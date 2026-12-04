@@ -204,7 +204,8 @@ def generate_plots(results: List[PrequentialResult]) -> None:
     fig.savefig(os.path.join(PLOTS_DIR, "phase1_learning_curves.png"), dpi=150)
     plt.close(fig)
 
-    # 5. Initial Reliability Diagram (Top-Label + Class-Wise ECE reported)
+    # 5. Overall Pooled Reliability Diagram
+    # Predictions are pooled across all opponent types and seeds.
     fig, ax = plt.subplots(figsize=(6, 6))
     ax.plot([0, 1], [0, 1], "k--", label="Perfect calibration")
     for p in ("freq", "existing_ensemble"):
@@ -221,10 +222,19 @@ def generate_plots(results: List[PrequentialResult]) -> None:
         accs = [a for a, m in zip(rel["empirical_accuracy"], mask) if m]
         top_ece = rel["ece"][0]
         cw_ece = cw["classwise_ece"]
-        ax.plot(confs, accs, marker="o", label=f"{p} (Top-ECE={top_ece:.3f}, CW-ECE={cw_ece:.3f})")
+        ax.plot(confs,
+                accs,
+                marker="o",
+                label=f"{p} (Pooled Top-ECE={top_ece:.3f})")   
     ax.set_xlabel("Predicted Top-1 Confidence")
     ax.set_ylabel("Empirical Top-1 Accuracy")
-    ax.set_title("Phase 1: Initial Reliability Diagram")
+    ax.set_title("Phase 1: Overall Pooled Reliability Diagram")
+    ax.text(
+    0.5, -0.16,
+    "Predictions pooled across all 8 opponent types and 10 seeds.",
+    transform=ax.transAxes,
+    ha="center",
+    fontsize=8)
     ax.legend(loc="best")
     ax.grid(alpha=0.3)
     plt.tight_layout()
