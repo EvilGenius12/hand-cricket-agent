@@ -77,11 +77,23 @@ def brier_score_step(probs: Sequence[float], true_index: int) -> float:
 
 
 def accuracy_step(probs: Sequence[float], true_index: int) -> float:
-    """Returns 1.0 if deterministic argmax matches true_index, else 0.0."""
+    """
+    Expected top-1 accuracy, splitting credit equally
+    among classes tied for the highest probability.
+    """
     vec = validate_prob_vector(probs)
     _validate_true_index(true_index, len(vec))
-    pred_idx = max(range(len(vec)), key=lambda i: vec[i])
-    return 1.0 if pred_idx == true_index else 0.0
+
+    max_prob = max(vec)
+    tied_indices = [
+        i for i, p in enumerate(vec)
+        if math.isclose(p, max_prob, rel_tol=1e-9, abs_tol=1e-12)
+    ]
+
+    if true_index in tied_indices:
+        return 1.0 / len(tied_indices)
+
+    return 0.0
 
 
 def rolling_mean(values: Sequence[float], window: int = 25) -> List[float]:
@@ -107,6 +119,7 @@ def reliability_bins(
 ) -> Dict[str, List[float]]:
     """
     Compute top-label confidence bins, empirical accuracies, bin counts, and top-label ECE.
+    Uses tie-aware expected top-1 accuracy for consistency with accuracy_step().
     """
     if num_bins <= 0:
         raise ValueError("num_bins must be positive.")
@@ -118,8 +131,7 @@ def reliability_bins(
 
     for probs, y in zip(all_probs, true_indices):
         conf = max(probs)
-        pred_idx = max(range(len(probs)), key=lambda i: probs[i])
-        correct = 1.0 if pred_idx == y else 0.0
+        correct = accuracy_step(probs, y)
         b = min(int(conf * num_bins), num_bins - 1)
         bin_counts[b] += 1
         bin_conf_sum[b] += conf

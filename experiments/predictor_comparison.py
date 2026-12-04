@@ -43,6 +43,11 @@ def run_comparison(
             )
             predictors = build_statistical_baselines(config=cfg)
             eval_map = evaluate_predictors_on_sequence(predictors, sim_result)
+
+            # Preserve the dictionary key as the unique experiment opponent name.
+            for result in eval_map.values():
+                result.opponent_name = opp_name
+
             all_results.extend(eval_map.values())
 
     return all_results

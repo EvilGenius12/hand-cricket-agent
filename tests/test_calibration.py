@@ -50,3 +50,21 @@ def test_calibration_rejects_mismatched_lengths() -> None:
         reliability_bins(probs, ys)
     with pytest.raises(ValueError):
         multiclass_calibration_metrics(probs, ys)
+
+
+def test_uniform_accuracy_is_point_one() -> None:
+    probs = [0.1] * 10
+    assert math.isclose(accuracy_step(probs, 0), 0.1)
+
+
+def test_tied_maximum_accuracy() -> None:
+    probs = [0.5, 0.5, 0.0]
+    assert math.isclose(accuracy_step(probs, 0), 0.5)
+    assert math.isclose(accuracy_step(probs, 1), 0.5)
+    assert math.isclose(accuracy_step(probs, 2), 0.0)
+
+
+def test_unique_maximum_accuracy() -> None:
+    probs = [0.8, 0.1, 0.1]
+    assert accuracy_step(probs, 0) == 1.0
+    assert accuracy_step(probs, 1) == 0.0
