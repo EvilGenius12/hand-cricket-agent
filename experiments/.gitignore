@@ -16,8 +16,8 @@ __pycache__/
 Thumbs.db
 
 # Generated data
-data/raw/
-data/processed/
+data/real/
+data/synthetic/
 
 # Model checkpoints
 *.pth
