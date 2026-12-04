@@ -12,14 +12,15 @@ import matplotlib.pyplot as plt
 
 from hand_cricket_engine import Config
 from src.evaluation.evaluator import PrequentialResult, evaluate_predictors_on_sequence
-from src.evaluation.metrics import reliability_bins
+from src.evaluation.metrics import multiclass_calibration_metrics, reliability_bins
 from src.models.statistical import build_statistical_baselines
 from src.simulation.opponents import build_default_opponents
 from src.simulation.simulator import simulate_sequence
 
 
-SEEDS: Sequence[int] = (42, 101, 202, 303, 404)
-NUM_STEPS: int = 250
+SEEDS: Sequence[int] = tuple(range(42, 52))  # 10 independent seeds
+NUM_STEPS: int = 300
+ROLLING_WINDOW: int = 25
 RESULTS_DIR = os.path.join("outputs", "results")
 PLOTS_DIR = os.path.join("outputs", "plots")
 
@@ -95,6 +96,25 @@ def export_csvs(results: List[PrequentialResult]) -> None:
                 f"{statistics.mean(accs):.6f}",
             ])
 
+    cal_path = os.path.join(RESULTS_DIR, "phase1_calibration_by_opponent.csv")
+    with open(cal_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["opponent", "predictor", "top_label_ece", "classwise_ece"])
+        for (opp, pred), runs in sorted(grouped.items()):
+            probs_all: List[List[float]] = []
+            ys_all: List[int] = []
+            for x in runs:
+                probs_all.extend(x.predicted_probs)
+                ys_all.extend(x.true_indices)
+            top_rel = reliability_bins(probs_all, ys_all, num_bins=10)
+            cw_rel = multiclass_calibration_metrics(probs_all, ys_all, num_bins=10)
+            writer.writerow([
+                opp,
+                pred,
+                f"{top_rel['ece'][0]:.6f}",
+                f"{cw_rel['classwise_ece']:.6f}",
+            ])
+
 
 def generate_plots(results: List[PrequentialResult]) -> None:
     os.makedirs(PLOTS_DIR, exist_ok=True)
@@ -108,7 +128,7 @@ def generate_plots(results: List[PrequentialResult]) -> None:
     stds = [statistics.pstdev(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
     ax.bar(predictors, means, yerr=stds, capsize=4, color="#2b6cb0")
     ax.set_ylabel("Mean Prequential Log Loss (lower is better)")
-    ax.set_title("Phase 1: Overall Log Loss Across All Synthetic Opponents")
+    ax.set_title("Phase 1: Overall Log Loss Across All Synthetic Opponents (10 Seeds)")
     ax.grid(axis="y", alpha=0.3)
     plt.xticks(rotation=20)
     plt.tight_layout()
@@ -121,7 +141,7 @@ def generate_plots(results: List[PrequentialResult]) -> None:
     b_stds = [statistics.pstdev(r.mean_brier_score for r in results if r.predictor_name == p) for p in predictors]
     ax.bar(predictors, b_means, yerr=b_stds, capsize=4, color="#2f855a")
     ax.set_ylabel("Mean Multiclass Brier Score (lower is better)")
-    ax.set_title("Phase 1: Overall Brier Score Across All Synthetic Opponents")
+    ax.set_title("Phase 1: Overall Brier Score Across All Synthetic Opponents (10 Seeds)")
     ax.grid(axis="y", alpha=0.3)
     plt.xticks(rotation=20)
     plt.tight_layout()
@@ -154,27 +174,32 @@ def generate_plots(results: List[PrequentialResult]) -> None:
     fig.savefig(os.path.join(PLOTS_DIR, "phase1_performance_by_opponent.png"), dpi=150)
     plt.close(fig)
 
-    # 4. Learning Curves (Cumulative Log Loss vs Observations on Switching Opponent)
-    fig, ax = plt.subplots(figsize=(10, 5))
-    for p in predictors:
-        curves = [
-            r.cumulative_mean_log_loss()
-            for r in results
-            if r.opponent_name == "switching" and r.predictor_name == p
-        ]
-        avg_curve = [sum(step_vals) / len(step_vals) for step_vals in zip(*curves)]
-        ax.plot(range(1, len(avg_curve) + 1), avg_curve, label=p)
-    ax.axvline(50, color="gray", linestyle="--", label="Regime switch (t=50)")
-    ax.set_xlabel("Observations")
-    ax.set_ylabel("Cumulative Mean Log Loss")
-    ax.set_title("Phase 1: Learning & Adaptation Curve (Switching Opponent)")
-    ax.legend(loc="best", fontsize=8)
-    ax.grid(alpha=0.3)
+    # 4. Rolling Learning & Adaptation Curves on Both Switching Opponents
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
+    switch_specs = [
+        ("switching", 50, "Early Switch (t=50: Biased -> Alternating)"),
+        ("switching_late", 150, "Late Switch (t=150: Alternating -> Biased)"),
+    ]
+    for ax, (opp_key, switch_step, title) in zip(axes, switch_specs):
+        for p in predictors:
+            curves = [
+                r.rolling_log_loss(window=ROLLING_WINDOW)
+                for r in results
+                if r.opponent_name == opp_key and r.predictor_name == p
+            ]
+            avg_curve = [sum(step_vals) / len(step_vals) for step_vals in zip(*curves)]
+            ax.plot(range(1, len(avg_curve) + 1), avg_curve, label=p)
+        ax.axvline(switch_step, color="gray", linestyle="--", label=f"Switch (t={switch_step})")
+        ax.set_xlabel("Observations")
+        ax.set_title(title)
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel(f"Rolling {ROLLING_WINDOW}-Step Mean Log Loss")
+    axes[1].legend(loc="best", fontsize=8)
     plt.tight_layout()
     fig.savefig(os.path.join(PLOTS_DIR, "phase1_learning_curves.png"), dpi=150)
     plt.close(fig)
 
-    # 5. Initial Reliability Diagram (Existing Ensemble vs Frequency)
+    # 5. Initial Reliability Diagram (Top-Label + Class-Wise ECE reported)
     fig, ax = plt.subplots(figsize=(6, 6))
     ax.plot([0, 1], [0, 1], "k--", label="Perfect calibration")
     for p in ("freq", "existing_ensemble"):
@@ -185,11 +210,13 @@ def generate_plots(results: List[PrequentialResult]) -> None:
                 probs_all.extend(r.predicted_probs)
                 ys_all.extend(r.true_indices)
         rel = reliability_bins(probs_all, ys_all, num_bins=10)
+        cw = multiclass_calibration_metrics(probs_all, ys_all, num_bins=10)
         mask = [c > 0 for c in rel["bin_counts"]]
         confs = [c for c, m in zip(rel["mean_confidence"], mask) if m]
         accs = [a for a, m in zip(rel["empirical_accuracy"], mask) if m]
-        ece = rel["ece"][0]
-        ax.plot(confs, accs, marker="o", label=f"{p} (ECE={ece:.3f})")
+        top_ece = rel["ece"][0]
+        cw_ece = cw["classwise_ece"]
+        ax.plot(confs, accs, marker="o", label=f"{p} (Top-ECE={top_ece:.3f}, CW-ECE={cw_ece:.3f})")
     ax.set_xlabel("Predicted Top-1 Confidence")
     ax.set_ylabel("Empirical Top-1 Accuracy")
     ax.set_title("Phase 1: Initial Reliability Diagram")

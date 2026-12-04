@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional
 
 from hand_cricket_engine import Config, PlayerProfile
 
 
 class BasePredictor:
-    """Common interface for all statistical, neural, and ensemble predictors."""
+    """
+    Common stateful online interface for statistical, neural, and ensemble predictors.
+    Predictors maintain their own internal history/buffers updated via `update()`,
+    and compute next-move probabilities in `predict(context)` before observing the outcome.
+    """
 
     name: str = "base_predictor"
 
@@ -19,11 +23,7 @@ class BasePredictor:
     def reset(self) -> None:
         raise NotImplementedError
 
-    def predict(
-        self,
-        history: Sequence[int],
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[float]:
+    def predict(self, context: Optional[Dict[str, Any]] = None) -> List[float]:
         """Return unrounded probability distribution of length K summing to 1.0."""
         raise NotImplementedError
 
@@ -61,11 +61,7 @@ class EngineSubmodelPredictor(BasePredictor):
     def reset(self) -> None:
         self._profile = PlayerProfile(player_id=f"eval_{self.name}", config=self.cfg)
 
-    def predict(
-        self,
-        history: Sequence[int],
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[float]:
+    def predict(self, context: Optional[Dict[str, Any]] = None) -> List[float]:
         ctx = self._profile.derive_ctx(context)
         preds = self._profile._all_predictions(ctx)
         if self.model_name == "ensemble":

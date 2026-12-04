@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence
+from typing import Any, Dict, List, Sequence
 
 from src.evaluation.metrics import (
     accuracy_step,
     brier_score_step,
     log_loss_step,
+    multiclass_calibration_metrics,
     reliability_bins,
+    rolling_mean,
 )
 from src.models.statistical import BasePredictor
 from src.simulation.simulator import SimulationResult
@@ -50,8 +52,18 @@ class PrequentialResult:
             out.append(running / idx)
         return out
 
-    def calibration_summary(self, num_bins: int = 10) -> Dict[str, List[float]]:
-        return reliability_bins(self.predicted_probs, self.true_indices, num_bins=num_bins)
+    def rolling_log_loss(self, window: int = 25) -> List[float]:
+        return rolling_mean(self.step_log_losses, window=window)
+
+    def calibration_summary(self, num_bins: int = 10) -> Dict[str, Any]:
+        top_rel = reliability_bins(self.predicted_probs, self.true_indices, num_bins=num_bins)
+        cw_rel = multiclass_calibration_metrics(self.predicted_probs, self.true_indices, num_bins=num_bins)
+        return {
+            **top_rel,
+            "top_label_ece": top_rel["ece"][0],
+            "classwise_ece": cw_rel["classwise_ece"],
+            "per_class_ece": cw_rel["per_class_ece"],
+        }
 
 
 def evaluate_prequential(
@@ -60,11 +72,10 @@ def evaluate_prequential(
 ) -> PrequentialResult:
     """
     Evaluate `predictor` strictly prequentially on `sim_result`:
-    At each step t, predict using history[0:t] BEFORE calling update(move_t).
+    At each step t, predict using internal state BEFORE calling update(move_t).
     """
     predictor.reset()
     index_map = {n: i for i, n in enumerate(predictor.legal)}
-    history: List[int] = []
 
     res = PrequentialResult(
         predictor_name=predictor.name,
@@ -73,7 +84,7 @@ def evaluate_prequential(
     )
 
     for step_rec in sim_result.steps:
-        probs = predictor.predict(history=history, context=step_rec.context)
+        probs = predictor.predict(context=step_rec.context)
         if len(probs) != predictor.K:
             raise ValueError(f"Expected {predictor.K} probabilities, got {len(probs)}.")
         prob_sum = sum(probs)
@@ -92,7 +103,6 @@ def evaluate_prequential(
             context=step_rec.context,
             my_move=step_rec.my_move,
         )
-        history.append(step_rec.opp_move)
 
     return res
 

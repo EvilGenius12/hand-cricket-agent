@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -244,7 +243,11 @@ class ReactiveOpponent(BaseOpponent):
 
 
 class SwitchingOpponent(BaseOpponent):
-    """Switches from phase_1 opponent to phase_2 opponent at switch_at; tests adaptation & BOCPD."""
+    """
+    Switches from phase_1 opponent to phase_2 opponent at `switch_at`; tests adaptation & BOCPD.
+    State semantics: only the currently active component (`phase_1` before `switch_at`, `phase_2`
+    from `switch_at` onward) receives `observe_outcome()`, so `phase_2` starts at step 0 at the switch.
+    """
 
     name = "switching"
 
@@ -311,7 +314,11 @@ class SwitchingOpponent(BaseOpponent):
 
 
 class MixedOpponent(BaseOpponent):
-    """Probabilistically blends two sub-opponents on each ball."""
+    """
+    Probabilistically blends two sub-opponents on each ball.
+    State semantics: both `opponent_a` and `opponent_b` receive `observe_outcome()` on every ball
+    so time-indexed components (such as AlternatingOpponent) remain synchronized with global step parity.
+    """
 
     name = "mixed"
 
@@ -381,7 +388,7 @@ class MixedOpponent(BaseOpponent):
 
 
 def build_default_opponents(seed: int = 42) -> Dict[str, BaseOpponent]:
-    """Instantiate the standard suite of 7 synthetic opponents with distinct seeds."""
+    """Instantiate the standard suite of synthetic opponents with distinct seeds."""
     return {
         "random": RandomOpponent(seed=seed),
         "biased": BiasedOpponent(favoured_numbers=(3, 7, 8), favoured_mass=0.70, seed=seed + 1),
@@ -389,5 +396,11 @@ def build_default_opponents(seed: int = 42) -> Dict[str, BaseOpponent]:
         "alternating": AlternatingOpponent(pair=(4, 9), follow_prob=0.90, seed=seed + 3),
         "reactive": ReactiveOpponent(offset=1, react_prob=0.75, seed=seed + 4),
         "switching": SwitchingOpponent(switch_at=50, seed=seed + 5),
-        "mixed": MixedOpponent(weight_a=0.60, seed=seed + 6),
+        "switching_late": SwitchingOpponent(
+            phase_1=AlternatingOpponent(pair=(1, 5), follow_prob=0.90),
+            phase_2=BiasedOpponent(favoured_numbers=(7, 9), favoured_mass=0.80),
+            switch_at=150,
+            seed=seed + 6,
+        ),
+        "mixed": MixedOpponent(weight_a=0.60, seed=seed + 7),
     }

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 
-from hand_cricket_engine import Config
+from hand_cricket_engine import Config, PlayerProfile
 from src.evaluation.evaluator import evaluate_prequential
+from src.evaluation.metrics import multiclass_calibration_metrics, rolling_mean
 from src.models.statistical import EngineSubmodelPredictor, build_statistical_baselines
 from src.simulation.opponents import AlternatingOpponent, BiasedOpponent
 from src.simulation.simulator import simulate_sequence
@@ -49,3 +50,27 @@ def test_prequential_no_future_leakage() -> None:
 
     assert res_short.predicted_probs == res_long.predicted_probs[:20]
     assert res_short.step_log_losses == res_long.step_log_losses[:20]
+
+
+def test_difficulty_subset_reports_active_leading_model() -> None:
+    cfg = Config(legal_numbers=tuple(range(1, 11)))
+    prof = PlayerProfile("test_diff", cfg)
+    # Give delta_reaction artificially high weight while keeping hard models lower
+    prof.weights = {name: 0.01 for name in prof.names}
+    prof.weights["delta_reaction"] = 0.91
+
+    hard_active = {"freq", "recency", "markov1", "markov2"}
+    out = prof.predict(context={"role": "bat"}, difficulty="hard")
+    assert out["leading_model"] in hard_active
+    assert set(out["model_weights"].keys()).issubset(hard_active)
+
+
+def test_multiclass_calibration_and_rolling_mean() -> None:
+    probs = [[0.7, 0.3, 0.0], [0.2, 0.8, 0.0], [0.1, 0.1, 0.8]]
+    ys = [0, 1, 2]
+    cw = multiclass_calibration_metrics(probs, ys, num_bins=5)
+    assert 0.0 <= cw["classwise_ece"] <= 1.0
+    assert len(cw["per_class_ece"]) == 3
+
+    rm = rolling_mean([1.0, 2.0, 3.0, 4.0], window=2)
+    assert rm == [1.0, 1.5, 2.5, 3.5]
