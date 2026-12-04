@@ -21,9 +21,9 @@ def brier_score_step(probs: Sequence[float], true_index: int) -> float:
 
 
 def accuracy_step(probs: Sequence[float], true_index: int) -> float:
-    """Returns 1.0 if true_index achieves the maximum predicted probability, else 0.0."""
-    max_p = max(probs)
-    return 1.0 if probs[true_index] >= max_p - 1e-12 else 0.0
+    """Returns 1.0 if deterministic argmax matches true_index, else 0.0."""
+    pred_idx = max(range(len(probs)), key=lambda i: probs[i])
+    return 1.0 if pred_idx == true_index else 0.0
 
 
 def reliability_bins(
