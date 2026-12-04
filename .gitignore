@@ -1,24 +1,16 @@
-# Python cache files
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Virtual environments
+.pytest_cache/
 .venv/
 venv/
-env/
-
-# IDE settings
-.vscode/
-
-# OS files
+.env
+.env.*
+!.env.example
+.ipynb_checkpoints/
+*.pt
+*.pth
+player_profiles/*.json
+!player_profiles/.gitkeep
 .DS_Store
 Thumbs.db
-
-# Test and coverage files
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Temporary files
-*.log

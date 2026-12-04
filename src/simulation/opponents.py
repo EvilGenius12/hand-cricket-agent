@@ -197,7 +197,11 @@ class AlternatingOpponent(BaseOpponent):
 
 
 class ReactiveOpponent(BaseOpponent):
-    """Conditions move on the AI's previous move (e.g., copying or shifting); tests reaction models."""
+    """
+    Conditions move on the AI's previous move (`my_prev_move`).
+    When `my_prev_move` is None (e.g., first ball of a new innings), falls back to a uniform draw
+    rather than reading stale history across innings boundaries.
+    """
 
     name = "reactive"
 
@@ -220,14 +224,10 @@ class ReactiveOpponent(BaseOpponent):
         context: Optional[Dict[str, Any]] = None,
         my_prev_move: Optional[int] = None,
     ) -> int:
-        ref = my_prev_move
-        if ref is None and self.my_history:
-            ref = self.my_history[-1]
-
-        if ref is None or ref not in self._index:
+        if my_prev_move is None or my_prev_move not in self._index:
             return self.rng.choice(self.legal_numbers)
 
-        target_idx = (self._index[ref] + self.offset) % len(self.legal_numbers)
+        target_idx = (self._index[my_prev_move] + self.offset) % len(self.legal_numbers)
         target_move = self.legal_numbers[target_idx]
         if self.rng.random() < self.react_prob:
             return target_move

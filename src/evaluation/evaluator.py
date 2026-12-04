@@ -10,6 +10,7 @@ from src.evaluation.metrics import (
     multiclass_calibration_metrics,
     reliability_bins,
     rolling_mean,
+    validate_prob_vector,
 )
 from src.models.statistical import BasePredictor
 from src.simulation.simulator import SimulationResult
@@ -84,18 +85,14 @@ def evaluate_prequential(
     )
 
     for step_rec in sim_result.steps:
-        probs = predictor.predict(context=step_rec.context)
-        if len(probs) != predictor.K:
-            raise ValueError(f"Expected {predictor.K} probabilities, got {len(probs)}.")
-        prob_sum = sum(probs)
-        if abs(prob_sum - 1.0) > 1e-5:
-            raise ValueError(f"Probabilities from {predictor.name} sum to {prob_sum}, not 1.0.")
+        raw_probs = predictor.predict(context=step_rec.context)
+        probs = validate_prob_vector(raw_probs, expected_len=predictor.K)
 
         true_idx = index_map[step_rec.opp_move]
         res.step_log_losses.append(log_loss_step(probs, true_idx))
         res.step_brier_scores.append(brier_score_step(probs, true_idx))
         res.step_accuracies.append(accuracy_step(probs, true_idx))
-        res.predicted_probs.append(list(probs))
+        res.predicted_probs.append(probs)
         res.true_indices.append(true_idx)
 
         predictor.update(

@@ -4,30 +4,86 @@ import math
 from typing import Any, Dict, List, Sequence
 
 
+def validate_prob_vector(
+    probs: Sequence[float],
+    expected_len: int | None = None,
+    tol: float = 1e-5,
+) -> List[float]:
+    """Validate that `probs` is a finite, non-negative probability simplex vector."""
+    vec = [float(p) for p in probs]
+    if not vec:
+        raise ValueError("Probability vector must be non-empty.")
+    if expected_len is not None and len(vec) != expected_len:
+        raise ValueError(f"Expected {expected_len} probabilities, got {len(vec)}.")
+
+    for i, p in enumerate(vec):
+        if not math.isfinite(p):
+            raise ValueError(f"Non-finite probability at index {i}: {p!r}")
+        if p < -tol or p > 1.0 + tol:
+            raise ValueError(f"Probability out of [0, 1] at index {i}: {p!r}")
+
+    total = sum(vec)
+    if abs(total - 1.0) > tol:
+        raise ValueError(f"Probabilities sum to {total}, expected 1.0 within tol={tol}.")
+
+    return vec
+
+
+def _validate_predictions_and_labels(
+    all_probs: Sequence[Sequence[float]],
+    true_indices: Sequence[int],
+) -> int:
+    """Ensure prediction and label sequences match in length and class indices are valid."""
+    if len(all_probs) != len(true_indices):
+        raise ValueError(
+            f"Length mismatch: got {len(all_probs)} predictions and {len(true_indices)} labels."
+        )
+    if not all_probs:
+        return 0
+
+    K = len(all_probs[0])
+    for step_idx, (probs, y) in enumerate(zip(all_probs, true_indices)):
+        validate_prob_vector(probs, expected_len=K)
+        if isinstance(y, bool) or not isinstance(y, int) or not (0 <= y < K):
+            raise ValueError(f"Invalid label index {y!r} at step {step_idx} for K={K}.")
+    return K
+
+
 def log_loss_step(probs: Sequence[float], true_index: int, eps: float = 1e-12) -> float:
     """Negative log-likelihood (nats) for a single categorical prediction."""
-    p = max(float(probs[true_index]), eps)
+    vec = validate_prob_vector(probs)
+    if not (0 <= true_index < len(vec)):
+        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
+    p = max(vec[true_index], eps)
     return -math.log(p)
 
 
 def brier_score_step(probs: Sequence[float], true_index: int) -> float:
     """Multiclass Brier score in [0, 2] for a single prediction."""
+    vec = validate_prob_vector(probs)
+    if not (0 <= true_index < len(vec)):
+        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
     total = 0.0
-    for i, p in enumerate(probs):
+    for i, p in enumerate(vec):
         target = 1.0 if i == true_index else 0.0
-        diff = float(p) - target
+        diff = p - target
         total += diff * diff
     return total
 
 
 def accuracy_step(probs: Sequence[float], true_index: int) -> float:
     """Returns 1.0 if deterministic argmax matches true_index, else 0.0."""
-    pred_idx = max(range(len(probs)), key=lambda i: probs[i])
+    vec = validate_prob_vector(probs)
+    if not (0 <= true_index < len(vec)):
+        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
+    pred_idx = max(range(len(vec)), key=lambda i: vec[i])
     return 1.0 if pred_idx == true_index else 0.0
 
 
 def rolling_mean(values: Sequence[float], window: int = 25) -> List[float]:
     """Compute trailing rolling average with window size `window`."""
+    if window <= 0:
+        raise ValueError("window must be a positive integer.")
     out: List[float] = []
     running = 0.0
     for i, v in enumerate(values):
@@ -48,6 +104,10 @@ def reliability_bins(
     """
     Compute top-label confidence bins, empirical accuracies, bin counts, and top-label ECE.
     """
+    if num_bins <= 0:
+        raise ValueError("num_bins must be positive.")
+    _validate_predictions_and_labels(all_probs, true_indices)
+
     bin_counts = [0] * num_bins
     bin_conf_sum = [0.0] * num_bins
     bin_acc_sum = [0.0] * num_bins
@@ -73,7 +133,8 @@ def reliability_bins(
             a_avg = bin_acc_sum[b] / cnt
             mean_conf.append(c_avg)
             mean_acc.append(a_avg)
-            ece += (cnt / n) * abs(a_avg - c_avg)
+            if n > 0:
+                ece += (cnt / n) * abs(a_avg - c_avg)
         else:
             mean_conf.append((b + 0.5) / num_bins)
             mean_acc.append(0.0)
@@ -95,11 +156,13 @@ def multiclass_calibration_metrics(
     Class-wise calibration across all K outcomes (one-vs-rest per class, averaged across classes).
     Complements top-label ECE by checking probability calibration across all 10 numbers.
     """
-    if not all_probs:
+    if num_bins <= 0:
+        raise ValueError("num_bins must be positive.")
+    K = _validate_predictions_and_labels(all_probs, true_indices)
+    if K == 0:
         return {"classwise_ece": 0.0, "per_class_ece": []}
 
     n = len(true_indices)
-    K = len(all_probs[0])
     per_class_ece: List[float] = []
 
     for k in range(K):
