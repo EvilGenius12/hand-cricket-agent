@@ -4,6 +4,9 @@ import math
 import pytest
 
 from src.evaluation.metrics import (
+    accuracy_step,
+    brier_score_step,
+    log_loss_step,
     multiclass_calibration_metrics,
     reliability_bins,
     validate_prob_vector,
@@ -21,11 +24,23 @@ def test_validate_prob_vector_rejects_invalid() -> None:
     with pytest.raises(ValueError):
         validate_prob_vector([0.5, 0.5], expected_len=3)
     with pytest.raises(ValueError):
-        validate_prob_vector([-0.1, 0.6, 0.5])
+        validate_prob_vector([-1e-6, 0.500001, 0.5])
+    with pytest.raises(ValueError):
+        validate_prob_vector([1.000001, 0.0, 0.0])
     with pytest.raises(ValueError):
         validate_prob_vector([float("nan"), 0.5, 0.5])
     with pytest.raises(ValueError):
         validate_prob_vector([0.2, 0.2, 0.2])
+
+
+def test_step_metrics_reject_bool_or_out_of_range_index() -> None:
+    probs = [0.2, 0.3, 0.5]
+    with pytest.raises(ValueError):
+        log_loss_step(probs, True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        brier_score_step(probs, -1)
+    with pytest.raises(ValueError):
+        accuracy_step(probs, 3)
 
 
 def test_calibration_rejects_mismatched_lengths() -> None:

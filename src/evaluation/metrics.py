@@ -9,7 +9,7 @@ def validate_prob_vector(
     expected_len: int | None = None,
     tol: float = 1e-5,
 ) -> List[float]:
-    """Validate that `probs` is a finite, non-negative probability simplex vector."""
+    """Validate that `probs` is a finite probability vector strictly within [0, 1] summing to 1."""
     vec = [float(p) for p in probs]
     if not vec:
         raise ValueError("Probability vector must be non-empty.")
@@ -19,7 +19,7 @@ def validate_prob_vector(
     for i, p in enumerate(vec):
         if not math.isfinite(p):
             raise ValueError(f"Non-finite probability at index {i}: {p!r}")
-        if p < -tol or p > 1.0 + tol:
+        if p < 0.0 or p > 1.0:
             raise ValueError(f"Probability out of [0, 1] at index {i}: {p!r}")
 
     total = sum(vec)
@@ -27,6 +27,13 @@ def validate_prob_vector(
         raise ValueError(f"Probabilities sum to {total}, expected 1.0 within tol={tol}.")
 
     return vec
+
+
+def _validate_true_index(true_index: int, num_classes: int) -> None:
+    if isinstance(true_index, bool) or not isinstance(true_index, int):
+        raise ValueError(f"true_index must be an int (not bool), got {true_index!r}.")
+    if not (0 <= true_index < num_classes):
+        raise ValueError(f"true_index={true_index} out of range for K={num_classes}.")
 
 
 def _validate_predictions_and_labels(
@@ -52,8 +59,7 @@ def _validate_predictions_and_labels(
 def log_loss_step(probs: Sequence[float], true_index: int, eps: float = 1e-12) -> float:
     """Negative log-likelihood (nats) for a single categorical prediction."""
     vec = validate_prob_vector(probs)
-    if not (0 <= true_index < len(vec)):
-        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
+    _validate_true_index(true_index, len(vec))
     p = max(vec[true_index], eps)
     return -math.log(p)
 
@@ -61,8 +67,7 @@ def log_loss_step(probs: Sequence[float], true_index: int, eps: float = 1e-12) -
 def brier_score_step(probs: Sequence[float], true_index: int) -> float:
     """Multiclass Brier score in [0, 2] for a single prediction."""
     vec = validate_prob_vector(probs)
-    if not (0 <= true_index < len(vec)):
-        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
+    _validate_true_index(true_index, len(vec))
     total = 0.0
     for i, p in enumerate(vec):
         target = 1.0 if i == true_index else 0.0
@@ -74,8 +79,7 @@ def brier_score_step(probs: Sequence[float], true_index: int) -> float:
 def accuracy_step(probs: Sequence[float], true_index: int) -> float:
     """Returns 1.0 if deterministic argmax matches true_index, else 0.0."""
     vec = validate_prob_vector(probs)
-    if not (0 <= true_index < len(vec)):
-        raise ValueError(f"true_index={true_index} out of range for K={len(vec)}.")
+    _validate_true_index(true_index, len(vec))
     pred_idx = max(range(len(vec)), key=lambda i: vec[i])
     return 1.0 if pred_idx == true_index else 0.0
 
