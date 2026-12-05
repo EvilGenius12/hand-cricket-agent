@@ -177,17 +177,18 @@ def run_benchmark_against_baselines(
 
 def run_heldout_opponent_generalization(
     heldout: Sequence[str] = HELDOUT_OPPONENTS,
-) -> List[Dict[str, object]]:
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
     """
     Fully independent zero-shot opponent-family generalisation experiment:
       1. Exclude `heldout` ('switching', 'switching_late') before generating training trajectories.
       2. Run hyperparameter selection strictly on chronological validation data from the
          remaining 6 opponent families so held-out families never influence architecture choice.
-      3. Evaluate the independently selected transfer GRU zero-shot on unseen test seeds (52..61)
+      3. Preserve all 5 candidate validation results (`heldout_search_rows`) for auditability.
+      4. Evaluate the independently selected transfer GRU zero-shot on unseen test seeds (52..61)
          for the held-out opponent families alongside all statistical baselines.
     """
     sims_no_switch = generate_training_trajectories(exclude_opponents=heldout)
-    selected_tag, _, transfer_model, transfer_hist, _ = run_hyperparameter_search(
+    selected_tag, _, transfer_model, transfer_hist, heldout_search_rows = run_hyperparameter_search(
         sims_no_switch,
         search_label="heldout-6family",
     )
@@ -209,26 +210,37 @@ def run_heldout_opponent_generalization(
             "heldout_opponent": opp,
             "predictor": pred,
             "selected_gru_config": selected_tag if pred.startswith("gru") else "n/a",
+            "selected_6family_val_loss": round(transfer_hist.best_val_loss, 6) if pred.startswith("gru") else "n/a",
             "log_loss_mean": round(statistics.mean(x.mean_log_loss for x in runs), 6),
             "brier_mean": round(statistics.mean(x.mean_brier_score for x in runs), 6),
             "accuracy_mean": round(statistics.mean(x.mean_accuracy for x in runs), 6),
         })
-    return rows
+    return heldout_search_rows, rows
 
 
-def export_heldout_csv(heldout_rows: List[Dict[str, object]]) -> str:
+def export_heldout_csvs(
+    heldout_search_rows: List[Dict[str, object]],
+    heldout_rows: List[Dict[str, object]],
+) -> Tuple[str, str]:
     os.makedirs(RESULTS_DIR, exist_ok=True)
+    hp_path = os.path.join(RESULTS_DIR, "phase2_heldout_hyperparameter_search.csv")
+    with open(hp_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(heldout_search_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(heldout_search_rows)
+
     heldout_path = os.path.join(RESULTS_DIR, "phase2_heldout_opponent_generalization.csv")
     with open(heldout_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(heldout_rows[0].keys()))
         writer.writeheader()
         writer.writerows(heldout_rows)
-    return heldout_path
+    return hp_path, heldout_path
 
 
 def export_phase2_csvs(
     search_rows: List[Dict[str, object]],
     results: List[PrequentialResult],
+    heldout_search_rows: List[Dict[str, object]],
     heldout_rows: List[Dict[str, object]],
 ) -> None:
     os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -295,7 +307,43 @@ def export_phase2_csvs(
                 f"{cw_ece:.6f}",
             ])
 
-    export_heldout_csv(heldout_rows)
+    export_heldout_csvs(heldout_search_rows, heldout_rows)
+
+
+def _plot_overall_bar_chart(
+    predictors: List[str],
+    means: List[float],
+    stds: List[float],
+) -> None:
+    os.makedirs(PLOTS_DIR, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(10, 5.2))
+    colors = ["#c53030" if p.startswith("gru") else "#2b6cb0" for p in predictors]
+    ax.bar(predictors, means, yerr=stds, capsize=4, color=colors)
+    ax.set_ylabel("Mean Prequential Log Loss (lower is better)")
+    ax.set_title(
+        "Phase 2: Statistical Baselines vs GRU Across All Opponents (10 Unseen Seeds)\n"
+        "Error bars show ±1 SD across 80 runs (8 opponent families × 10 seeds), not CIs of the grand mean"
+    )
+    ax.grid(axis="y", alpha=0.3)
+    plt.xticks(rotation=25, ha="right")
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "phase2_log_loss_comparison.png"), dpi=150)
+    plt.close(fig)
+
+
+def refresh_overall_bar_plot_from_csv() -> None:
+    raw_path = os.path.join(RESULTS_DIR, "phase2_raw_runs.csv")
+    if not os.path.exists(raw_path):
+        return
+    by_pred: Dict[str, List[float]] = defaultdict(list)
+    with open(raw_path, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            by_pred[row["predictor"]].append(float(row["log_loss"]))
+    predictors = list(by_pred.keys())
+    means = [statistics.mean(by_pred[p]) for p in predictors]
+    stds = [statistics.pstdev(by_pred[p]) for p in predictors]
+    _plot_overall_bar_chart(predictors, means, stds)
 
 
 def generate_phase2_plots(
@@ -321,18 +369,9 @@ def generate_phase2_plots(
     predictors = list(dict.fromkeys(r.predictor_name for r in results))
     opponents = list(dict.fromkeys(r.opponent_name for r in results))
 
-    fig, ax = plt.subplots(figsize=(10, 5))
     means = [statistics.mean(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
     stds = [statistics.pstdev(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
-    colors = ["#c53030" if p.startswith("gru") else "#2b6cb0" for p in predictors]
-    ax.bar(predictors, means, yerr=stds, capsize=4, color=colors)
-    ax.set_ylabel("Mean Prequential Log Loss (lower is better)")
-    ax.set_title("Phase 2: Statistical Baselines vs GRU Across All Opponents (10 Unseen Seeds)")
-    ax.grid(axis="y", alpha=0.3)
-    plt.xticks(rotation=25, ha="right")
-    plt.tight_layout()
-    fig.savefig(os.path.join(PLOTS_DIR, "phase2_log_loss_comparison.png"), dpi=150)
-    plt.close(fig)
+    _plot_overall_bar_chart(predictors, means, stds)
 
     matrix = [
         [
@@ -389,15 +428,17 @@ def main() -> None:
     parser.add_argument(
         "--heldout-only",
         action="store_true",
-        help="Run only the independent 6-family held-out generalisation experiment.",
+        help="Run only the independent 6-family held-out generalisation experiment and refresh bar plot annotation.",
     )
     args = parser.parse_args()
 
     if args.heldout_only:
         print("Running independent held-out opponent-family generalisation experiment...", flush=True)
-        heldout_rows = run_heldout_opponent_generalization()
-        out_path = export_heldout_csv(heldout_rows)
-        print(f"\nHeld-out opponent generalisation CSV saved to: {out_path}\n")
+        heldout_search_rows, heldout_rows = run_heldout_opponent_generalization()
+        hp_path, out_path = export_heldout_csvs(heldout_search_rows, heldout_rows)
+        refresh_overall_bar_plot_from_csv()
+        print(f"\nHeld-out hyperparameter search CSV saved to : {hp_path}")
+        print(f"Held-out opponent generalisation CSV saved to: {out_path}\n")
         print(f"{'Opponent':<16} | {'Predictor':<18} | {'GRU Config':<18} | {'Log Loss':<10} | {'Brier':<10} | {'Tie-Acc':<10}")
         print("-" * 92)
         for row in heldout_rows:
@@ -429,9 +470,9 @@ def main() -> None:
     results = run_benchmark_against_baselines(best_model)
 
     print("Running independent held-out opponent-family generalisation experiment...", flush=True)
-    heldout_rows = run_heldout_opponent_generalization()
+    heldout_search_rows, heldout_rows = run_heldout_opponent_generalization()
 
-    export_phase2_csvs(search_rows, results, heldout_rows)
+    export_phase2_csvs(search_rows, results, heldout_search_rows, heldout_rows)
     generate_phase2_plots(best_history, results)
 
     print("\nPhase 2 comparison complete.")
