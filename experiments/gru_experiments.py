@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import csv
+import os
+import statistics
+import time
+from collections import defaultdict
+from typing import Dict, List, Sequence, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import torch
+
+from hand_cricket_engine import Config
+from src.evaluation.evaluator import PrequentialResult, evaluate_predictors_on_sequence
+from src.evaluation.metrics import multiclass_calibration_metrics, reliability_bins
+from src.models.gru_model import (
+    GRUConfig,
+    GRUPredictor,
+    OpponentGRU,
+    TrainingHistory,
+    build_chronological_splits,
+    save_gru_checkpoint,
+    train_gru,
+)
+from src.models.statistical import BasePredictor, build_statistical_baselines
+from src.simulation.opponents import build_default_opponents
+from src.simulation.simulator import SimulationResult, simulate_sequence
+
+torch.set_num_threads(min(4, os.cpu_count() or 1))
+
+TRAIN_SEEDS: Sequence[int] = tuple(range(10, 26))   # 16 seeds strictly disjoint from test seeds
+TEST_SEEDS: Sequence[int] = tuple(range(52, 62))    # 10 unseen seeds for final evaluation
+NUM_STEPS: int = 300
+ROLLING_WINDOW: int = 25
+
+MODELS_DIR = os.path.join("outputs", "models")
+RESULTS_DIR = os.path.join("outputs", "results")
+PLOTS_DIR = os.path.join("outputs", "plots")
+
+
+def generate_training_trajectories(
+    seeds: Sequence[int] = TRAIN_SEEDS,
+    num_steps: int = NUM_STEPS,
+) -> List[SimulationResult]:
+    sims: List[SimulationResult] = []
+    for seed in seeds:
+        opponents = build_default_opponents(seed=seed)
+        for opp_name, opponent in opponents.items():
+            sims.append(
+                simulate_sequence(
+                    opponent=opponent,
+                    num_steps=num_steps,
+                    seed=seed,
+                    session_id=f"train_{opp_name}_s{seed}",
+                )
+            )
+    return sims
+
+
+def run_hyperparameter_search(
+    sims: Sequence[SimulationResult],
+) -> Tuple[GRUConfig, OpponentGRU, TrainingHistory, List[Dict[str, object]]]:
+    """
+    Evaluate candidate GRU configurations strictly on chronological validation loss.
+    Test split remains untouched during hyperparameter selection.
+    """
+    candidates: List[Tuple[str, GRUConfig]] = [
+        ("ctx_s8_h32_l1", GRUConfig(seq_len=8, embed_dim=16, hidden_dim=32, num_layers=1, dropout=0.1, use_context=True, lr=3e-3, batch_size=64, epochs=20, patience=4, seed=42)),
+        ("ctx_s16_h32_l1", GRUConfig(seq_len=16, embed_dim=16, hidden_dim=32, num_layers=1, dropout=0.1, use_context=True, lr=3e-3, batch_size=64, epochs=20, patience=4, seed=42)),
+        ("ctx_s16_h64_l1", GRUConfig(seq_len=16, embed_dim=24, hidden_dim=64, num_layers=1, dropout=0.15, use_context=True, lr=2e-3, batch_size=64, epochs=20, patience=4, seed=42)),
+        ("ctx_s24_h64_l2", GRUConfig(seq_len=24, embed_dim=24, hidden_dim=64, num_layers=2, dropout=0.2, use_context=True, lr=2e-3, batch_size=64, epochs=20, patience=4, seed=42)),
+        ("noctx_s16_h32_l1", GRUConfig(seq_len=16, embed_dim=16, hidden_dim=32, num_layers=1, dropout=0.1, use_context=False, lr=3e-3, batch_size=64, epochs=20, patience=4, seed=42)),
+    ]
+
+    search_rows: List[Dict[str, object]] = []
+    best_cfg: GRUConfig = candidates[0][1]
+    best_model: OpponentGRU | None = None
+    best_history: TrainingHistory | None = None
+    best_val = float("inf")
+
+    for idx, (tag, cfg) in enumerate(candidates, start=1):
+        print(f"  [{idx}/{len(candidates)}] Training {tag}...", flush=True)
+        train_ds, val_ds, _ = build_chronological_splits(
+            sims,
+            seq_len=cfg.seq_len,
+            train_ratio=0.75,
+            val_ratio=0.15,
+        )
+        t0 = time.perf_counter()
+        model, hist = train_gru(train_ds, val_ds, cfg)
+        elapsed = time.perf_counter() - t0
+        param_count = sum(p.numel() for p in model.parameters())
+        print(
+            f"        -> best_epoch={hist.best_epoch}, best_val_loss={hist.best_val_loss:.4f} ({elapsed:.1f}s)",
+            flush=True,
+        )
+
+        search_rows.append({
+            "config_name": tag,
+            "seq_len": cfg.seq_len,
+            "embed_dim": cfg.embed_dim,
+            "hidden_dim": cfg.hidden_dim,
+            "num_layers": cfg.num_layers,
+            "use_context": cfg.use_context,
+            "lr": cfg.lr,
+            "dropout": cfg.dropout,
+            "params": param_count,
+            "best_epoch": hist.best_epoch,
+            "best_val_loss": round(hist.best_val_loss, 6),
+            "train_seconds": round(elapsed, 3),
+        })
+
+        if hist.best_val_loss < best_val:
+            best_val = hist.best_val_loss
+            best_cfg = cfg
+            best_model = model
+            best_history = hist
+
+    assert best_model is not None and best_history is not None
+    return best_cfg, best_model, best_history, search_rows
+
+
+def run_benchmark_against_baselines(
+    best_model: OpponentGRU,
+    seeds: Sequence[int] = TEST_SEEDS,
+    num_steps: int = NUM_STEPS,
+) -> List[PrequentialResult]:
+    cfg = Config(legal_numbers=tuple(range(1, 11)))
+    all_results: List[PrequentialResult] = []
+
+    for seed in seeds:
+        opponents = build_default_opponents(seed=seed)
+        for opp_name, opponent in opponents.items():
+            sim_result = simulate_sequence(
+                opponent=opponent,
+                num_steps=num_steps,
+                seed=seed,
+                session_id=f"test_{opp_name}_s{seed}",
+            )
+            predictors: List[BasePredictor] = build_statistical_baselines(config=cfg)
+            predictors.append(
+                GRUPredictor(best_model, config=cfg, display_name="gru_frozen", online_lr=0.0)
+            )
+            predictors.append(
+                GRUPredictor(best_model, config=cfg, display_name="gru_online", online_lr=2e-3)
+            )
+
+            eval_map = evaluate_predictors_on_sequence(predictors, sim_result)
+            for result in eval_map.values():
+                result.opponent_name = opp_name
+            all_results.extend(eval_map.values())
+
+    return all_results
+
+
+def export_phase2_csvs(
+    search_rows: List[Dict[str, object]],
+    results: List[PrequentialResult],
+) -> None:
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+
+    hp_path = os.path.join(RESULTS_DIR, "phase2_hyperparameter_search.csv")
+    with open(hp_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(search_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(search_rows)
+
+    raw_path = os.path.join(RESULTS_DIR, "phase2_raw_runs.csv")
+    with open(raw_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["opponent", "predictor", "seed", "num_steps", "log_loss", "brier_score", "accuracy"])
+        for r in results:
+            writer.writerow([
+                r.opponent_name,
+                r.predictor_name,
+                r.seed,
+                r.num_steps,
+                f"{r.mean_log_loss:.6f}",
+                f"{r.mean_brier_score:.6f}",
+                f"{r.mean_accuracy:.6f}",
+            ])
+
+    grouped: Dict[tuple, List[PrequentialResult]] = defaultdict(list)
+    for r in results:
+        grouped[(r.opponent_name, r.predictor_name)].append(r)
+
+    summary_path = os.path.join(RESULTS_DIR, "phase2_summary_by_opponent.csv")
+    with open(summary_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "opponent",
+            "predictor",
+            "log_loss_mean",
+            "log_loss_std",
+            "brier_mean",
+            "brier_std",
+            "accuracy_mean",
+            "top_label_ece",
+            "classwise_ece",
+        ])
+        for (opp, pred), runs in sorted(grouped.items()):
+            lls = [x.mean_log_loss for x in runs]
+            briers = [x.mean_brier_score for x in runs]
+            accs = [x.mean_accuracy for x in runs]
+            probs_all: List[List[float]] = []
+            ys_all: List[int] = []
+            for x in runs:
+                probs_all.extend(x.predicted_probs)
+                ys_all.extend(x.true_indices)
+            top_ece = reliability_bins(probs_all, ys_all, num_bins=10)["ece"][0]
+            cw_ece = multiclass_calibration_metrics(probs_all, ys_all, num_bins=10)["classwise_ece"]
+            writer.writerow([
+                opp,
+                pred,
+                f"{statistics.mean(lls):.6f}",
+                f"{statistics.pstdev(lls):.6f}",
+                f"{statistics.mean(briers):.6f}",
+                f"{statistics.pstdev(briers):.6f}",
+                f"{statistics.mean(accs):.6f}",
+                f"{top_ece:.6f}",
+                f"{cw_ece:.6f}",
+            ])
+
+
+def generate_phase2_plots(
+    history: TrainingHistory,
+    results: List[PrequentialResult],
+) -> None:
+    os.makedirs(PLOTS_DIR, exist_ok=True)
+
+    # 1. GRU Training vs Validation Loss Curve
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    epochs = range(1, len(history.train_losses) + 1)
+    ax.plot(epochs, history.train_losses, marker="o", label="Train Cross-Entropy")
+    ax.plot(epochs, history.val_losses, marker="s", label="Validation Cross-Entropy")
+    ax.axvline(history.best_epoch, color="gray", linestyle="--", label=f"Best Epoch ({history.best_epoch})")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Cross-Entropy Loss (nats)")
+    ax.set_title("Phase 2: Selected GRU Training vs Validation Loss")
+    ax.legend(loc="best")
+    ax.grid(alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "phase2_training_validation_curve.png"), dpi=150)
+    plt.close(fig)
+
+    predictors = list(dict.fromkeys(r.predictor_name for r in results))
+    opponents = list(dict.fromkeys(r.opponent_name for r in results))
+
+    # 2. Overall Log Loss Comparison (Statistical Baselines vs GRU)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    means = [statistics.mean(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
+    stds = [statistics.pstdev(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
+    colors = ["#c53030" if p.startswith("gru") else "#2b6cb0" for p in predictors]
+    ax.bar(predictors, means, yerr=stds, capsize=4, color=colors)
+    ax.set_ylabel("Mean Prequential Log Loss (lower is better)")
+    ax.set_title("Phase 2: Statistical Baselines vs GRU Across All Opponents (10 Unseen Seeds)")
+    ax.grid(axis="y", alpha=0.3)
+    plt.xticks(rotation=25, ha="right")
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "phase2_log_loss_comparison.png"), dpi=150)
+    plt.close(fig)
+
+    # 3. Heatmap by Opponent Type
+    matrix = [
+        [
+            statistics.mean(
+                r.mean_log_loss for r in results if r.opponent_name == opp and r.predictor_name == p
+            )
+            for p in predictors
+        ]
+        for opp in opponents
+    ]
+    fig, ax = plt.subplots(figsize=(11, 6))
+    im = ax.imshow(matrix, cmap="YlGnBu_r", aspect="auto")
+    ax.set_xticks(range(len(predictors)))
+    ax.set_xticklabels(predictors, rotation=25, ha="right")
+    ax.set_yticks(range(len(opponents)))
+    ax.set_yticklabels(opponents)
+    for i in range(len(opponents)):
+        for j in range(len(predictors)):
+            ax.text(j, i, f"{matrix[i][j]:.2f}", ha="center", va="center", color="black", fontsize=8)
+    fig.colorbar(im, ax=ax, label="Mean Log Loss")
+    ax.set_title("Phase 2: Mean Log Loss by Opponent Type (Baselines vs GRU)")
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "phase2_performance_by_opponent.png"), dpi=150)
+    plt.close(fig)
+
+    # 4. Rolling Adaptation Curves on Switching Opponents
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
+    focus_models = ("markov1", "existing_ensemble", "gru_frozen", "gru_online")
+    switch_specs = [
+        ("switching", 50, "Early Switch (t=50: Biased -> Alternating)"),
+        ("switching_late", 150, "Late Switch (t=150: Alternating -> Biased)"),
+    ]
+    for ax, (opp_key, switch_step, title) in zip(axes, switch_specs):
+        for p in focus_models:
+            curves = [
+                r.rolling_log_loss(window=ROLLING_WINDOW)
+                for r in results
+                if r.opponent_name == opp_key and r.predictor_name == p
+            ]
+            avg_curve = [sum(step_vals) / len(step_vals) for step_vals in zip(*curves)]
+            ax.plot(range(1, len(avg_curve) + 1), avg_curve, label=p)
+        ax.axvline(switch_step, color="gray", linestyle="--", label=f"Switch (t={switch_step})")
+        ax.set_xlabel("Observations")
+        ax.set_title(title)
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel(f"Rolling {ROLLING_WINDOW}-Step Mean Log Loss")
+    axes[1].legend(loc="best", fontsize=8)
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "phase2_switching_adaptation.png"), dpi=150)
+    plt.close(fig)
+
+
+def main() -> None:
+    print("Generating training trajectories...", flush=True)
+    train_sims = generate_training_trajectories()
+
+    print("Running validation hyperparameter search...", flush=True)
+    best_cfg, best_model, best_history, search_rows = run_hyperparameter_search(train_sims)
+
+    ckpt_path = os.path.join(MODELS_DIR, "best_gru.pt")
+    save_gru_checkpoint(ckpt_path, best_model, best_history)
+    print(f"Best GRU checkpoint saved to: {ckpt_path} (best_val_loss={best_history.best_val_loss:.4f})", flush=True)
+
+    print("Running prequential benchmark on 10 unseen test seeds...", flush=True)
+    results = run_benchmark_against_baselines(best_model)
+
+    export_phase2_csvs(search_rows, results)
+    generate_phase2_plots(best_history, results)
+
+    print("\nPhase 2 comparison complete.")
+    print(f"CSV outputs saved to: {RESULTS_DIR}")
+    print(f"Plots saved to      : {PLOTS_DIR}\n")
+
+    predictors = list(dict.fromkeys(r.predictor_name for r in results))
+    print(f"{'Predictor':<20} | {'Mean Log Loss':<14} | {'Mean Brier':<12} | {'Tie-Acc':<10}")
+    print("-" * 64)
+    for p in predictors:
+        runs = [r for r in results if r.predictor_name == p]
+        ll = statistics.mean(r.mean_log_loss for r in runs)
+        br = statistics.mean(r.mean_brier_score for r in runs)
+        ac = statistics.mean(r.mean_accuracy for r in runs)
+        print(f"{p:<20} | {ll:<14.4f} | {br:<12.4f} | {ac:<10.4f}")
+
+
+if __name__ == "__main__":
+    main()
