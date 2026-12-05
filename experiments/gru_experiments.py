@@ -31,7 +31,7 @@ from src.simulation.simulator import SimulationResult, simulate_sequence
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 
 TRAIN_SEEDS: Sequence[int] = tuple(range(10, 26))   # 16 seeds strictly disjoint from test seeds
-TEST_SEEDS: Sequence[int] = tuple(range(52, 62))    # 10 unseen seeds for final evaluation
+TEST_SEEDS: Sequence[int] = tuple(range(52, 62))    # 10 unseen seeds across all 8 opponent families
 NUM_STEPS: int = 300
 ROLLING_WINDOW: int = 25
 
@@ -43,11 +43,15 @@ PLOTS_DIR = os.path.join("outputs", "plots")
 def generate_training_trajectories(
     seeds: Sequence[int] = TRAIN_SEEDS,
     num_steps: int = NUM_STEPS,
+    exclude_opponents: Sequence[str] = (),
 ) -> List[SimulationResult]:
     sims: List[SimulationResult] = []
+    excluded = set(exclude_opponents)
     for seed in seeds:
         opponents = build_default_opponents(seed=seed)
         for opp_name, opponent in opponents.items():
+            if opp_name in excluded:
+                continue
             sims.append(
                 simulate_sequence(
                     opponent=opponent,
@@ -126,13 +130,23 @@ def run_benchmark_against_baselines(
     best_model: OpponentGRU,
     seeds: Sequence[int] = TEST_SEEDS,
     num_steps: int = NUM_STEPS,
+    only_opponents: Sequence[str] | None = None,
 ) -> List[PrequentialResult]:
+    """
+    Evaluate predictors prequentially on unseen random seeds (52..61).
+    Note: In the primary benchmark, all 8 opponent families appear in both train and test
+    seeds (testing unseen-seed generalisation). When `only_opponents` is specified,
+    evaluates zero-shot transfer to completely held-out opponent families.
+    """
     cfg = Config(legal_numbers=tuple(range(1, 11)))
     all_results: List[PrequentialResult] = []
+    allowed = set(only_opponents) if only_opponents is not None else None
 
     for seed in seeds:
         opponents = build_default_opponents(seed=seed)
         for opp_name, opponent in opponents.items():
+            if allowed is not None and opp_name not in allowed:
+                continue
             sim_result = simulate_sequence(
                 opponent=opponent,
                 num_steps=num_steps,
@@ -144,7 +158,7 @@ def run_benchmark_against_baselines(
                 GRUPredictor(best_model, config=cfg, display_name="gru_frozen", online_lr=0.0)
             )
             predictors.append(
-                GRUPredictor(best_model, config=cfg, display_name="gru_online", online_lr=2e-3)
+                GRUPredictor(best_model, config=cfg, display_name="gru_online", online_lr=5e-4)
             )
 
             eval_map = evaluate_predictors_on_sequence(predictors, sim_result)
@@ -155,9 +169,42 @@ def run_benchmark_against_baselines(
     return all_results
 
 
+def run_heldout_opponent_generalization(best_cfg: GRUConfig) -> List[Dict[str, object]]:
+    """
+    Train a GRU while completely holding out ('switching', 'switching_late') from training,
+    then evaluate zero-shot generalisation onto those unseen opponent families on TEST_SEEDS.
+    """
+    heldout = ("switching", "switching_late")
+    sims_no_switch = generate_training_trajectories(exclude_opponents=heldout)
+    train_ds, val_ds, _ = build_chronological_splits(
+        sims_no_switch,
+        seq_len=best_cfg.seq_len,
+        train_ratio=0.75,
+        val_ratio=0.15,
+    )
+    transfer_model, _ = train_gru(train_ds, val_ds, best_cfg)
+    results = run_benchmark_against_baselines(transfer_model, only_opponents=heldout)
+
+    grouped: Dict[tuple, List[PrequentialResult]] = defaultdict(list)
+    for r in results:
+        grouped[(r.opponent_name, r.predictor_name)].append(r)
+
+    rows: List[Dict[str, object]] = []
+    for (opp, pred), runs in sorted(grouped.items()):
+        rows.append({
+            "heldout_opponent": opp,
+            "predictor": pred,
+            "log_loss_mean": round(statistics.mean(x.mean_log_loss for x in runs), 6),
+            "brier_mean": round(statistics.mean(x.mean_brier_score for x in runs), 6),
+            "accuracy_mean": round(statistics.mean(x.mean_accuracy for x in runs), 6),
+        })
+    return rows
+
+
 def export_phase2_csvs(
     search_rows: List[Dict[str, object]],
     results: List[PrequentialResult],
+    heldout_rows: List[Dict[str, object]],
 ) -> None:
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -223,6 +270,12 @@ def export_phase2_csvs(
                 f"{cw_ece:.6f}",
             ])
 
+    heldout_path = os.path.join(RESULTS_DIR, "phase2_heldout_opponent_generalization.csv")
+    with open(heldout_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(heldout_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(heldout_rows)
+
 
 def generate_phase2_plots(
     history: TrainingHistory,
@@ -230,7 +283,6 @@ def generate_phase2_plots(
 ) -> None:
     os.makedirs(PLOTS_DIR, exist_ok=True)
 
-    # 1. GRU Training vs Validation Loss Curve
     fig, ax = plt.subplots(figsize=(8, 4.5))
     epochs = range(1, len(history.train_losses) + 1)
     ax.plot(epochs, history.train_losses, marker="o", label="Train Cross-Entropy")
@@ -248,7 +300,6 @@ def generate_phase2_plots(
     predictors = list(dict.fromkeys(r.predictor_name for r in results))
     opponents = list(dict.fromkeys(r.opponent_name for r in results))
 
-    # 2. Overall Log Loss Comparison (Statistical Baselines vs GRU)
     fig, ax = plt.subplots(figsize=(10, 5))
     means = [statistics.mean(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
     stds = [statistics.pstdev(r.mean_log_loss for r in results if r.predictor_name == p) for p in predictors]
@@ -262,7 +313,6 @@ def generate_phase2_plots(
     fig.savefig(os.path.join(PLOTS_DIR, "phase2_log_loss_comparison.png"), dpi=150)
     plt.close(fig)
 
-    # 3. Heatmap by Opponent Type
     matrix = [
         [
             statistics.mean(
@@ -287,7 +337,6 @@ def generate_phase2_plots(
     fig.savefig(os.path.join(PLOTS_DIR, "phase2_performance_by_opponent.png"), dpi=150)
     plt.close(fig)
 
-    # 4. Rolling Adaptation Curves on Switching Opponents
     fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
     focus_models = ("markov1", "existing_ensemble", "gru_frozen", "gru_online")
     switch_specs = [
@@ -328,7 +377,10 @@ def main() -> None:
     print("Running prequential benchmark on 10 unseen test seeds...", flush=True)
     results = run_benchmark_against_baselines(best_model)
 
-    export_phase2_csvs(search_rows, results)
+    print("Running held-out opponent-family generalisation experiment...", flush=True)
+    heldout_rows = run_heldout_opponent_generalization(best_cfg)
+
+    export_phase2_csvs(search_rows, results, heldout_rows)
     generate_phase2_plots(best_history, results)
 
     print("\nPhase 2 comparison complete.")

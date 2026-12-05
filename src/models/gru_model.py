@@ -66,36 +66,64 @@ class GRUConfig:
     lr: float = 3e-3
     weight_decay: float = 1e-4
     batch_size: int = 64
-    epochs: int = 25
-    patience: int = 5
+    epochs: int = 20
+    patience: int = 4
     seed: int = 42
+
+    def __post_init__(self) -> None:
+        if self.num_classes < 2:
+            raise ValueError(f"num_classes must be >= 2, got {self.num_classes}")
+        if self.seq_len < 1:
+            raise ValueError(f"seq_len must be >= 1, got {self.seq_len}")
+        if self.embed_dim < 1:
+            raise ValueError(f"embed_dim must be >= 1, got {self.embed_dim}")
+        if self.hidden_dim < 1:
+            raise ValueError(f"hidden_dim must be >= 1, got {self.hidden_dim}")
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if not (0.0 <= self.dropout < 1.0):
+            raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
+        if self.lr <= 0.0:
+            raise ValueError(f"lr must be > 0, got {self.lr}")
+        if self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be >= 0, got {self.weight_decay}")
+        if self.batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
+        if self.epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {self.epochs}")
+        if self.patience < 1:
+            raise ValueError(f"patience must be >= 1, got {self.patience}")
 
 
 class SequenceWindowDataset(Dataset):
     """
     Sliding-window dataset over chronological trajectory segments.
-    Token convention:
-      - 0 is reserved for <PAD> / <NONE>
-      - 1..K map to legal moves (index + 1)
-    At step t within a partition [start_idx, end_idx), inputs only use steps
-    from [start_idx, t) so no partition ever accesses observations from another split.
+    Each item returns:
+      - opp_seq:  LongTensor [seq_len]   (historical opponent moves; 0 = <PAD>)
+      - my_seq:   LongTensor [seq_len]   (historical agent moves; 0 = <NONE/PAD>)
+      - ctx_seq:  FloatTensor [seq_len, CONTEXT_DIM] (historical contexts aligned 1:1 with moves)
+      - curr_ctx: FloatTensor [CONTEXT_DIM] (current pre-move context at prediction step t)
+      - target:   LongTensor []          (observed opponent move class index 0..K-1)
     """
 
     def __init__(
         self,
-        samples: Sequence[Tuple[List[int], List[int], List[List[float]], int]],
+        samples: Sequence[Tuple[List[int], List[int], List[List[float]], List[float], int]],
     ) -> None:
         self.samples = list(samples)
 
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        opp_seq, my_seq, ctx_seq, target_idx = self.samples[idx]
+    def __getitem__(
+        self, idx: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        opp_seq, my_seq, ctx_seq, curr_ctx, target_idx = self.samples[idx]
         return (
             torch.tensor(opp_seq, dtype=torch.long),
             torch.tensor(my_seq, dtype=torch.long),
             torch.tensor(ctx_seq, dtype=torch.float32),
+            torch.tensor(curr_ctx, dtype=torch.float32),
             torch.tensor(target_idx, dtype=torch.long),
         )
 
@@ -104,13 +132,13 @@ def _extract_windows_from_segment(
     steps: Sequence[StepRecord],
     index_map: Dict[int, int],
     seq_len: int,
-) -> List[Tuple[List[int], List[int], List[List[float]], int]]:
+) -> List[Tuple[List[int], List[int], List[List[float]], List[float], int]]:
     """
-    Build supervised (opp_seq, my_seq, ctx_seq, target_class) examples strictly inside `steps`.
-    For step i in 0..len(steps)-1, history is taken only from steps[max(0, i-seq_len):i]
-    and left-padded with token 0 up to `seq_len`.
+    Build supervised (opp_seq, my_seq, ctx_seq, curr_ctx, target_class) examples strictly inside `steps`.
+    Historical context vectors in `ctx_seq` remain strictly aligned with their corresponding
+    historical moves in `hist`, while `curr_ctx` carries `rec.context` separately.
     """
-    samples: List[Tuple[List[int], List[int], List[List[float]], int]] = []
+    samples: List[Tuple[List[int], List[int], List[List[float]], List[float], int]] = []
     zero_ctx = [0.0] * CONTEXT_DIM
 
     for i, rec in enumerate(steps):
@@ -122,13 +150,11 @@ def _extract_windows_from_segment(
         my_tokens = [0] * pad_len + [
             (index_map[h.my_move] + 1 if h.my_move in index_map else 0) for h in hist
         ]
-        ctx_vecs = [zero_ctx] * pad_len + [encode_context(h.context) for h in hist]
-
-        if pad_len > 0:
-            ctx_vecs[-1] = encode_context(rec.context)
+        ctx_vecs = [zero_ctx[:] for _ in range(pad_len)] + [encode_context(h.context) for h in hist]
+        curr_ctx = encode_context(rec.context)
 
         target_class = index_map[rec.opp_move]
-        samples.append((opp_tokens, my_tokens, ctx_vecs, target_class))
+        samples.append((opp_tokens, my_tokens, ctx_vecs, curr_ctx, target_class))
 
     return samples
 
@@ -148,9 +174,9 @@ def build_chronological_splits(
         raise ValueError("Invalid split ratios; require train_ratio + val_ratio < 1.0.")
 
     index_map = {n: i for i, n in enumerate(legal_numbers)}
-    train_samples: List[Tuple[List[int], List[int], List[List[float]], int]] = []
-    val_samples: List[Tuple[List[int], List[int], List[List[float]], int]] = []
-    test_samples: List[Tuple[List[int], List[int], List[List[float]], int]] = []
+    train_samples: List[Tuple[List[int], List[int], List[List[float]], List[float], int]] = []
+    val_samples: List[Tuple[List[int], List[int], List[List[float]], List[float], int]] = []
+    test_samples: List[Tuple[List[int], List[int], List[List[float]], List[float], int]] = []
 
     for sim in sim_results:
         n = len(sim.steps)
@@ -176,9 +202,10 @@ class OpponentGRU(nn.Module):
     """
     GRU sequence model predicting raw logits over K=10 Hand-Cricket moves.
     Inputs:
-      - opp_seq: LongTensor [B, T] with values in 0..K (0 = <PAD>)
-      - my_seq:  LongTensor [B, T] with values in 0..K (0 = <NONE/PAD>)
-      - ctx_seq: FloatTensor [B, T, CONTEXT_DIM]
+      - opp_seq:  LongTensor [B, T] with values in 0..K (0 = <PAD>)
+      - my_seq:   LongTensor [B, T] with values in 0..K (0 = <NONE/PAD>)
+      - ctx_seq:  FloatTensor [B, T, CONTEXT_DIM] (historical contexts aligned to steps)
+      - curr_ctx: FloatTensor [B, CONTEXT_DIM] (current pre-move context fused at output head)
     """
 
     def __init__(self, cfg: GRUConfig) -> None:
@@ -200,13 +227,15 @@ class OpponentGRU(nn.Module):
             dropout=gru_dropout,
         )
         self.head_dropout = nn.Dropout(cfg.dropout)
-        self.fc = nn.Linear(cfg.hidden_dim, cfg.num_classes)
+        head_in_dim = cfg.hidden_dim + (CONTEXT_DIM if cfg.use_context else 0)
+        self.fc = nn.Linear(head_in_dim, cfg.num_classes)
 
     def forward_logits(
         self,
         opp_seq: torch.Tensor,
         my_seq: torch.Tensor,
         ctx_seq: Optional[torch.Tensor] = None,
+        curr_ctx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         opp_emb = self.opp_embedding(opp_seq)
         my_emb = self.my_embedding(my_seq)
@@ -216,22 +245,30 @@ class OpponentGRU(nn.Module):
                 ctx_seq = torch.zeros(
                     opp_seq.size(0), opp_seq.size(1), CONTEXT_DIM, device=opp_seq.device
                 )
+            if curr_ctx is None:
+                curr_ctx = torch.zeros(opp_seq.size(0), CONTEXT_DIM, device=opp_seq.device)
             features = torch.cat([opp_emb, my_emb, ctx_seq], dim=-1)
         else:
             features = torch.cat([opp_emb, my_emb], dim=-1)
 
         _, h_n = self.gru(features)  # h_n: [num_layers, B, hidden_dim]
-        last_hidden = h_n[-1]
-        logits = self.fc(self.head_dropout(last_hidden))
-        return logits
+        last_hidden = self.head_dropout(h_n[-1])
+
+        if self.cfg.use_context:
+            head_features = torch.cat([last_hidden, curr_ctx], dim=-1)
+        else:
+            head_features = last_hidden
+
+        return self.fc(head_features)
 
     def forward(
         self,
         opp_seq: torch.Tensor,
         my_seq: torch.Tensor,
         ctx_seq: Optional[torch.Tensor] = None,
+        curr_ctx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self.forward_logits(opp_seq, my_seq, ctx_seq)
+        return self.forward_logits(opp_seq, my_seq, ctx_seq, curr_ctx)
 
 
 @dataclass
@@ -252,13 +289,14 @@ def _evaluate_loss(
     total_loss = 0.0
     total_count = 0
     with torch.no_grad():
-        for opp_seq, my_seq, ctx_seq, targets in loader:
+        for opp_seq, my_seq, ctx_seq, curr_ctx, targets in loader:
             opp_seq = opp_seq.to(device)
             my_seq = my_seq.to(device)
             ctx_seq = ctx_seq.to(device)
+            curr_ctx = curr_ctx.to(device)
             targets = targets.to(device)
 
-            logits = model.forward_logits(opp_seq, my_seq, ctx_seq)
+            logits = model.forward_logits(opp_seq, my_seq, ctx_seq, curr_ctx)
             loss = criterion(logits, targets)
             bs = targets.size(0)
             total_loss += float(loss.item()) * bs
@@ -303,14 +341,15 @@ def train_gru(
         running_loss = 0.0
         seen = 0
 
-        for opp_seq, my_seq, ctx_seq, targets in train_loader:
+        for opp_seq, my_seq, ctx_seq, curr_ctx, targets in train_loader:
             opp_seq = opp_seq.to(dev)
             my_seq = my_seq.to(dev)
             ctx_seq = ctx_seq.to(dev)
+            curr_ctx = curr_ctx.to(dev)
             targets = targets.to(dev)
 
             optimizer.zero_grad()
-            logits = model.forward_logits(opp_seq, my_seq, ctx_seq)
+            logits = model.forward_logits(opp_seq, my_seq, ctx_seq, curr_ctx)
             loss = criterion(logits, targets)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -383,9 +422,9 @@ def load_gru_checkpoint(
 class GRUPredictor(BasePredictor):
     """
     Stateful online wrapper around OpponentGRU conforming to BasePredictor.
-    Maintains a rolling buffer of recent (opp_move, my_move, context) observations.
-    When `online_lr > 0`, performs a single prequential gradient step in `update()`
-    after `predict()` has been scored.
+    Maintains a rolling buffer of recent (opp_move, my_move, context) observations
+    strictly aligned 1:1 per historical step, while passing current pre-move context
+    separately to the output head.
     """
 
     def __init__(
@@ -402,6 +441,11 @@ class GRUPredictor(BasePredictor):
             raise ValueError(
                 f"Model num_classes={model.cfg.num_classes} does not match legal_numbers K={self.K}."
             )
+        if online_lr < 0.0:
+            raise ValueError(f"online_lr must be >= 0.0, got {online_lr}")
+        if not (0.0 <= prob_floor < 1.0):
+            raise ValueError(f"prob_floor must be in [0.0, 1.0), got {prob_floor}")
+
         self.name = display_name
         self.dev = device or torch.device("cpu")
         self._base_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -430,34 +474,34 @@ class GRUPredictor(BasePredictor):
     def _build_tensors(
         self,
         current_context: Optional[Dict[str, Any]],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         hist = list(self._buffer)
         pad_len = self.seq_len - len(hist)
         zero_ctx = [0.0] * CONTEXT_DIM
 
         opp_tokens = [0] * pad_len + [item[0] for item in hist]
         my_tokens = [0] * pad_len + [item[1] for item in hist]
-        ctx_vecs = [zero_ctx] * pad_len + [item[2] for item in hist]
-        if pad_len > 0:
-            ctx_vecs[-1] = encode_context(current_context)
+        ctx_vecs = [zero_ctx[:] for _ in range(pad_len)] + [item[2] for item in hist]
+        curr_ctx_vec = encode_context(current_context)
 
         opp_t = torch.tensor([opp_tokens], dtype=torch.long, device=self.dev)
         my_t = torch.tensor([my_tokens], dtype=torch.long, device=self.dev)
         ctx_t = torch.tensor([ctx_vecs], dtype=torch.float32, device=self.dev)
-        return opp_t, my_t, ctx_t
+        curr_ctx_t = torch.tensor([curr_ctx_vec], dtype=torch.float32, device=self.dev)
+        return opp_t, my_t, ctx_t, curr_ctx_t
 
     def predict_logits(self, context: Optional[Dict[str, Any]] = None) -> List[float]:
         self.model.eval()
-        opp_t, my_t, ctx_t = self._build_tensors(context)
+        opp_t, my_t, ctx_t, curr_ctx_t = self._build_tensors(context)
         with torch.no_grad():
-            logits = self.model.forward_logits(opp_t, my_t, ctx_t).squeeze(0)
+            logits = self.model.forward_logits(opp_t, my_t, ctx_t, curr_ctx_t).squeeze(0)
         return [float(x) for x in logits.cpu().tolist()]
 
     def predict(self, context: Optional[Dict[str, Any]] = None) -> List[float]:
         self.model.eval()
-        opp_t, my_t, ctx_t = self._build_tensors(context)
+        opp_t, my_t, ctx_t, curr_ctx_t = self._build_tensors(context)
         with torch.no_grad():
-            logits = self.model.forward_logits(opp_t, my_t, ctx_t).squeeze(0)
+            logits = self.model.forward_logits(opp_t, my_t, ctx_t, curr_ctx_t).squeeze(0)
             probs = torch.softmax(logits, dim=-1)
 
         raw = [float(p) for p in probs.cpu().tolist()]
@@ -480,10 +524,10 @@ class GRUPredictor(BasePredictor):
 
         if self._optimizer is not None:
             self.model.train()
-            opp_t, my_t, ctx_t = self._build_tensors(context)
+            opp_t, my_t, ctx_t, curr_ctx_t = self._build_tensors(context)
             target_t = torch.tensor([target_idx], dtype=torch.long, device=self.dev)
             self._optimizer.zero_grad()
-            logits = self.model.forward_logits(opp_t, my_t, ctx_t)
+            logits = self.model.forward_logits(opp_t, my_t, ctx_t, curr_ctx_t)
             loss = self._criterion(logits, target_t)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
