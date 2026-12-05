@@ -622,51 +622,83 @@ Latest verified test result:
 |---|---|
 | `outputs/results/` | CSV files containing experiment results. |
 | `outputs/plots/` | Generated plots and visualisations. |
-| `outputs/models/` | Saved model checkpoints. |
+| `outputs/models/` | Model checkpoints generated locally when experiments run. This directory is not currently tracked in Git. |
 
----
+The experiment code creates the checkpoint directory when needed. You should not expect a trained `.pt` checkpoint to be present immediately after cloning the repository.
 
 ## 10. Repository Structure
+
+The tree below reflects the files and directories currently tracked in the repository. Some modules are placeholders for planned phases and are not implemented yet.
 
 ```text
 hand-cricket-agent/
 │
+├── Hand-Cricket Opponent Modeling Agent.pdf
 ├── hand_cricket_engine.py
 ├── interactive_hand_cricket.py
+├── requirements.txt
+├── pyproject.toml
+├── .gitignore
 │
 ├── src/
+│   ├── __init__.py
 │   ├── models/
+│   │   ├── __init__.py
 │   │   ├── statistical.py
-│   │   └── gru_model.py
+│   │   ├── gru_model.py
+│   │   ├── ensemble.py                 # planned
+│   │   └── hmm_model.py                # planned
 │   │
 │   ├── evaluation/
+│   │   ├── __init__.py
 │   │   ├── evaluator.py
 │   │   └── metrics.py
 │   │
-│   └── simulation/
-│       ├── opponents.py
-│       └── simulator.py
+│   ├── simulation/
+│   │   ├── __init__.py
+│   │   ├── opponents.py
+│   │   └── simulator.py
+│   │
+│   ├── adaptation/
+│   │   ├── __init__.py
+│   │   ├── calibration.py              # planned
+│   │   └── changepoint.py              # planned
+│   │
+│   ├── explainability/
+│   │   ├── __init__.py
+│   │   └── explanations.py             # planned
+│   │
+│   └── game/
+│       ├── __init__.py
+│       ├── gui.py                      # planned
+│       └── strategy.py                 # planned
 │
 ├── experiments/
+│   ├── .gitignore
 │   ├── predictor_comparison.py
-│   └── gru_experiments.py
+│   ├── gru_experiments.py
+│   ├── calibration_experiments.py      # planned
+│   ├── hmm_experiments.py              # planned
+│   └── final_ablation.py               # planned
 │
 ├── tests/
-│   └── test_gru.py
+│   ├── test_models.py
+│   ├── test_simulator.py
+│   ├── test_gru.py
+│   ├── test_calibration.py
+│   └── test_integration.py
 │
-├── outputs/
-│   ├── models/
-│   ├── results/
-│   └── plots/
-│
-├── requirements.txt
-├── pyproject.toml
-└── README.md
+└── outputs/
+    ├── results/                        # generated CSV results
+    └── plots/                          # generated figures
+
+# Generated locally; not currently tracked:
+outputs/models/                         # trained model checkpoints
 ```
 
-This structure highlights the core implementation and experiment files. Additional modules may be introduced as later development phases are implemented.
+The `# planned` labels identify tracked placeholder files that are reserved for later development. They should not be interpreted as completed implementations.
 
----
+The `outputs/models/` directory is created locally by experiment runs when checkpoints are saved; it is not part of the current committed repository tree.
 
 ## 11. Limitations and Future Work
 
