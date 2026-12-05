@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import os
 import statistics
@@ -31,7 +32,8 @@ from src.simulation.simulator import SimulationResult, simulate_sequence
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 
 TRAIN_SEEDS: Sequence[int] = tuple(range(10, 26))   # 16 seeds strictly disjoint from test seeds
-TEST_SEEDS: Sequence[int] = tuple(range(52, 62))    # 10 unseen seeds across all 8 opponent families
+TEST_SEEDS: Sequence[int] = tuple(range(52, 62))    # 10 unseen seeds for final evaluation
+HELDOUT_OPPONENTS: Tuple[str, ...] = ("switching", "switching_late")
 NUM_STEPS: int = 300
 ROLLING_WINDOW: int = 25
 
@@ -65,10 +67,12 @@ def generate_training_trajectories(
 
 def run_hyperparameter_search(
     sims: Sequence[SimulationResult],
-) -> Tuple[GRUConfig, OpponentGRU, TrainingHistory, List[Dict[str, object]]]:
+    search_label: str = "primary",
+) -> Tuple[str, GRUConfig, OpponentGRU, TrainingHistory, List[Dict[str, object]]]:
     """
-    Evaluate candidate GRU configurations strictly on chronological validation loss.
-    Test split remains untouched during hyperparameter selection.
+    Evaluate candidate GRU configurations strictly on chronological validation loss
+    computed over `sims`. Test splits and any held-out opponent families remain
+    completely untouched during hyperparameter selection.
     """
     candidates: List[Tuple[str, GRUConfig]] = [
         ("ctx_s8_h32_l1", GRUConfig(seq_len=8, embed_dim=16, hidden_dim=32, num_layers=1, dropout=0.1, use_context=True, lr=3e-3, batch_size=64, epochs=20, patience=4, seed=42)),
@@ -79,13 +83,14 @@ def run_hyperparameter_search(
     ]
 
     search_rows: List[Dict[str, object]] = []
+    best_tag: str = candidates[0][0]
     best_cfg: GRUConfig = candidates[0][1]
     best_model: OpponentGRU | None = None
     best_history: TrainingHistory | None = None
     best_val = float("inf")
 
     for idx, (tag, cfg) in enumerate(candidates, start=1):
-        print(f"  [{idx}/{len(candidates)}] Training {tag}...", flush=True)
+        print(f"  [{search_label} {idx}/{len(candidates)}] Training {tag}...", flush=True)
         train_ds, val_ds, _ = build_chronological_splits(
             sims,
             seq_len=cfg.seq_len,
@@ -118,12 +123,13 @@ def run_hyperparameter_search(
 
         if hist.best_val_loss < best_val:
             best_val = hist.best_val_loss
+            best_tag = tag
             best_cfg = cfg
             best_model = model
             best_history = hist
 
     assert best_model is not None and best_history is not None
-    return best_cfg, best_model, best_history, search_rows
+    return best_tag, best_cfg, best_model, best_history, search_rows
 
 
 def run_benchmark_against_baselines(
@@ -134,9 +140,9 @@ def run_benchmark_against_baselines(
 ) -> List[PrequentialResult]:
     """
     Evaluate predictors prequentially on unseen random seeds (52..61).
-    Note: In the primary benchmark, all 8 opponent families appear in both train and test
-    seeds (testing unseen-seed generalisation). When `only_opponents` is specified,
-    evaluates zero-shot transfer to completely held-out opponent families.
+    - Primary benchmark (`only_opponents=None`): tests unseen-seed generalisation across all 8 families.
+    - Held-out transfer (`only_opponents=HELDOUT_OPPONENTS`): tests zero-shot generalisation onto
+      opponent families excluded from both training and hyperparameter selection.
     """
     cfg = Config(legal_numbers=tuple(range(1, 11)))
     all_results: List[PrequentialResult] = []
@@ -169,20 +175,28 @@ def run_benchmark_against_baselines(
     return all_results
 
 
-def run_heldout_opponent_generalization(best_cfg: GRUConfig) -> List[Dict[str, object]]:
+def run_heldout_opponent_generalization(
+    heldout: Sequence[str] = HELDOUT_OPPONENTS,
+) -> List[Dict[str, object]]:
     """
-    Train a GRU while completely holding out ('switching', 'switching_late') from training,
-    then evaluate zero-shot generalisation onto those unseen opponent families on TEST_SEEDS.
+    Fully independent zero-shot opponent-family generalisation experiment:
+      1. Exclude `heldout` ('switching', 'switching_late') before generating training trajectories.
+      2. Run hyperparameter selection strictly on chronological validation data from the
+         remaining 6 opponent families so held-out families never influence architecture choice.
+      3. Evaluate the independently selected transfer GRU zero-shot on unseen test seeds (52..61)
+         for the held-out opponent families alongside all statistical baselines.
     """
-    heldout = ("switching", "switching_late")
     sims_no_switch = generate_training_trajectories(exclude_opponents=heldout)
-    train_ds, val_ds, _ = build_chronological_splits(
+    selected_tag, _, transfer_model, transfer_hist, _ = run_hyperparameter_search(
         sims_no_switch,
-        seq_len=best_cfg.seq_len,
-        train_ratio=0.75,
-        val_ratio=0.15,
+        search_label="heldout-6family",
     )
-    transfer_model, _ = train_gru(train_ds, val_ds, best_cfg)
+    print(
+        f"Held-out transfer model selected independently: {selected_tag} "
+        f"(6-family val_loss={transfer_hist.best_val_loss:.4f})",
+        flush=True,
+    )
+
     results = run_benchmark_against_baselines(transfer_model, only_opponents=heldout)
 
     grouped: Dict[tuple, List[PrequentialResult]] = defaultdict(list)
@@ -194,11 +208,22 @@ def run_heldout_opponent_generalization(best_cfg: GRUConfig) -> List[Dict[str, o
         rows.append({
             "heldout_opponent": opp,
             "predictor": pred,
+            "selected_gru_config": selected_tag if pred.startswith("gru") else "n/a",
             "log_loss_mean": round(statistics.mean(x.mean_log_loss for x in runs), 6),
             "brier_mean": round(statistics.mean(x.mean_brier_score for x in runs), 6),
             "accuracy_mean": round(statistics.mean(x.mean_accuracy for x in runs), 6),
         })
     return rows
+
+
+def export_heldout_csv(heldout_rows: List[Dict[str, object]]) -> str:
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    heldout_path = os.path.join(RESULTS_DIR, "phase2_heldout_opponent_generalization.csv")
+    with open(heldout_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(heldout_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(heldout_rows)
+    return heldout_path
 
 
 def export_phase2_csvs(
@@ -270,11 +295,7 @@ def export_phase2_csvs(
                 f"{cw_ece:.6f}",
             ])
 
-    heldout_path = os.path.join(RESULTS_DIR, "phase2_heldout_opponent_generalization.csv")
-    with open(heldout_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(heldout_rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(heldout_rows)
+    export_heldout_csv(heldout_rows)
 
 
 def generate_phase2_plots(
@@ -364,21 +385,51 @@ def generate_phase2_plots(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Phase 2 GRU sequence modelling experiments.")
+    parser.add_argument(
+        "--heldout-only",
+        action="store_true",
+        help="Run only the independent 6-family held-out generalisation experiment.",
+    )
+    args = parser.parse_args()
+
+    if args.heldout_only:
+        print("Running independent held-out opponent-family generalisation experiment...", flush=True)
+        heldout_rows = run_heldout_opponent_generalization()
+        out_path = export_heldout_csv(heldout_rows)
+        print(f"\nHeld-out opponent generalisation CSV saved to: {out_path}\n")
+        print(f"{'Opponent':<16} | {'Predictor':<18} | {'GRU Config':<18} | {'Log Loss':<10} | {'Brier':<10} | {'Tie-Acc':<10}")
+        print("-" * 92)
+        for row in heldout_rows:
+            print(
+                f"{row['heldout_opponent']:<16} | {row['predictor']:<18} | "
+                f"{row['selected_gru_config']:<18} | {row['log_loss_mean']:<10.4f} | "
+                f"{row['brier_mean']:<10.4f} | {row['accuracy_mean']:<10.4f}"
+            )
+        return
+
     print("Generating training trajectories...", flush=True)
     train_sims = generate_training_trajectories()
 
     print("Running validation hyperparameter search...", flush=True)
-    best_cfg, best_model, best_history, search_rows = run_hyperparameter_search(train_sims)
+    best_tag, _, best_model, best_history, search_rows = run_hyperparameter_search(
+        train_sims,
+        search_label="primary-8family",
+    )
 
     ckpt_path = os.path.join(MODELS_DIR, "best_gru.pt")
     save_gru_checkpoint(ckpt_path, best_model, best_history)
-    print(f"Best GRU checkpoint saved to: {ckpt_path} (best_val_loss={best_history.best_val_loss:.4f})", flush=True)
+    print(
+        f"Best GRU checkpoint ({best_tag}) saved to: {ckpt_path} "
+        f"(best_val_loss={best_history.best_val_loss:.4f})",
+        flush=True,
+    )
 
     print("Running prequential benchmark on 10 unseen test seeds...", flush=True)
     results = run_benchmark_against_baselines(best_model)
 
-    print("Running held-out opponent-family generalisation experiment...", flush=True)
-    heldout_rows = run_heldout_opponent_generalization(best_cfg)
+    print("Running independent held-out opponent-family generalisation experiment...", flush=True)
+    heldout_rows = run_heldout_opponent_generalization()
 
     export_phase2_csvs(search_rows, results, heldout_rows)
     generate_phase2_plots(best_history, results)
