@@ -491,6 +491,12 @@ All figures are stored in `outputs/plots/`.
 
 Comparison of statistical predictors using log loss.
 
+**Brier Score Comparison**
+
+![Phase 1 Brier Score Comparison](outputs/plots/phase1_brier_comparison.png)
+
+Compares the statistical predictors using multiclass Brier score. Lower values indicate better probabilistic predictions.
+
 **Opponent-Specific Performance**
 
 ![Phase 1 Performance Heatmap](outputs/plots/phase1_performance_by_opponent.png)
